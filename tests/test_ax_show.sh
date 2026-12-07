@@ -81,6 +81,33 @@ _seed_state() {
     [[ "$output" == *"(minimize)"* ]]
 }
 
+@test "ax show prints the winning configuration from result.json" {
+    _prepare_optimize c_cfg
+    # A campaign that ran: result.json carries the best trial's objective and the
+    # axis values that produced it (as "ax optimize" records them).
+    printf '%s\n' \
+        '{"trials_done":3,"best":{"index":2,"objective":4.2,"id":"abc",
+          "parameters":{"train.x":7,"submit.nodes":2}}}' \
+        > "${CAMPAIGNS}/c_cfg/result.json"
+    run knit ax show --campaign c_cfg
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"best:       4.2"* ]]
+    # The config line lists every axis=value, sorted by axis name.
+    [[ "$output" == *"config:     submit.nodes=2, train.x=7"* ]]
+}
+
+@test "ax show omits the config line when no best parameters are recorded" {
+    _prepare_optimize c_nocfg
+    # A prepared-but-never-run campaign (best present but no parameters) must not
+    # print an empty config line.
+    printf '%s\n' \
+        '{"trials_done":0,"best":{"index":null,"objective":null,"id":"","parameters":null}}' \
+        > "${CAMPAIGNS}/c_nocfg/result.json"
+    run knit ax show --campaign c_nocfg
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"config:"* ]]
+}
+
 @test "ax show on a model campaign shows the axes and no best" {
     _prepare_model c_mod
     run knit ax show --campaign c_mod

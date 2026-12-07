@@ -54,8 +54,10 @@ it). Two commands drive it, mirroring `prepare` then `submit drain`:
 - `ax predict --campaign <name> [OUTPUT FLAGS] -- <same command>` asks the fitted
   model for the objective at a point you choose (see "Build a surrogate model").
 - `ax list` and `ax show --campaign <name>` report progress and the current best
-  from the campaign directory (no Ax process, no database). `ax show --diagnostics`
-  also reports the surrogate's cross-validated fit quality (R² / RMSE).
+  from the campaign directory (no Ax process, no database). `ax show` prints the
+  winning configuration (the axis values that produced the best objective) on a
+  `config:` line below the best. `ax show --diagnostics` also reports the
+  surrogate's cross-validated fit quality (R² / RMSE).
 
 ### Optimize a job over its declared space
 

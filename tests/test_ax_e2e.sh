@@ -155,6 +155,17 @@ _seed_state() {
     [ "$(jq -r '.trials_done' "${CAMPAIGNS}/e2e/result.json")" -eq 5 ]
     [ "$(_launch_count)" -eq 5 ]
 
+    # The winning configuration is recorded alongside the objective: the optimum
+    # is the x = 6 grid point, under the command-qualified axis name "train.x", so
+    # "ax show" can report which values won.
+    local bestx
+    bestx="$(jq -r '.best.parameters["train.x"]' "${CAMPAIGNS}/e2e/result.json")"
+    [ "$(printf '%.0f' "${bestx}")" -eq 6 ]
+    run knit ax show --campaign e2e
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"config:"* ]]
+    [[ "$output" == *"train.x=6"* ]]
+
     # A completed run leaves a resumable state.json holding every trial.
     [ "$(jq '.trials | length' "${CAMPAIGNS}/e2e/state.json")" -eq 5 ]
 

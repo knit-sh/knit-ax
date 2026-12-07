@@ -682,6 +682,9 @@ _knit_ax_optimize() {
     # Trial index -> child row id, filled by _knit_ax_observe (dynamic scope) and
     # read after the loop to record best_id (Ax's "best" gives only its own index).
     local -A _knit_ax_trial_row=()
+    # Trial index -> proposed axis values (JSON), filled by _knit_ax_ask (dynamic
+    # scope) and read by _knit_ax_observe to persist the best trial's parameters.
+    local -A _knit_ax_trial_params=()
 
     # --- start the Ax coprocess (activation confined to its subshell) ---
     local driver_prefix
@@ -757,14 +760,17 @@ _knit_ax_optimize() {
     local _knit_ax_campaign_mode="${campaign_mode}"
     local _knit_ax_done="${done_trials}"
     local _knit_ax_best_obj="" _knit_ax_best_idx="" _knit_ax_best_id=""
+    local _knit_ax_best_params=""
     if [[ "${campaign_mode}" != "model" ]]; then
         local seed_best
         _knit_ax_rpc seed_best '{"cmd":"best"}'
         _knit_ax_best_obj=$(knit_jq -r '.best.objective // empty' <<<"${seed_best}")
         _knit_ax_best_idx=$(knit_jq -r '.best.index // empty' <<<"${seed_best}")
+        _knit_ax_best_params=$(knit_jq -c '.best.params // empty' <<<"${seed_best}")
     fi
     _knit_ax_finish "${dir}" "${campaign}" "running" "${_knit_ax_done}" \
-        "${_knit_ax_best_id}" "${_knit_ax_best_idx}" "${_knit_ax_best_obj}"
+        "${_knit_ax_best_id}" "${_knit_ax_best_idx}" "${_knit_ax_best_obj}" \
+        "${_knit_ax_best_params}"
 
     # Progress-bar state, read by _knit_ax_progress_draw / _knit_ax_ask /
     # _knit_ax_observe through dynamic scope. Two bars (current + campaign) only
@@ -797,7 +803,7 @@ _knit_ax_optimize() {
     export KNIT_SOURCE_ID="${_saved_src_id}" KNIT_SOURCE_COMMAND="${_saved_src_cmd}"
 
     # --- resolve the best trial and record the final campaign state ---
-    local best_resp best_obj="" best_idx="" best_id="" total_done
+    local best_resp best_obj="" best_idx="" best_id="" best_params="" total_done
     _knit_ax_rpc best_resp '{"cmd":"best"}'
     total_done=$(knit_jq -r '.n_trials // 0' <<<"${best_resp}")
     # A model campaign records no best (see the seed above); leave the fields
@@ -806,6 +812,7 @@ _knit_ax_optimize() {
     if [[ "${campaign_mode}" != "model" ]]; then
         best_obj=$(knit_jq -r '.best.objective // empty' <<<"${best_resp}")
         best_idx=$(knit_jq -r '.best.index // empty' <<<"${best_resp}")
+        best_params=$(knit_jq -c '.best.params // empty' <<<"${best_resp}")
         if [[ -n "${best_idx}" && -v _knit_ax_trial_row["${best_idx}"] ]]; then
             best_id="${_knit_ax_trial_row[${best_idx}]}"
         fi
@@ -825,7 +832,7 @@ _knit_ax_optimize() {
     [[ "${show_progress}" == "true" ]] && knit_progress_bar_finish
 
     _knit_ax_finish "${dir}" "${campaign}" "${final_status}" "${total_done}" \
-        "${best_id}" "${best_idx}" "${best_obj}"
+        "${best_id}" "${best_idx}" "${best_obj}" "${best_params}"
     [[ -n "${best_obj}" ]] \
         && knit_info "ax optimize: best objective = %s (trial %s)." "${best_obj}" "${best_idx}"
 
@@ -851,10 +858,13 @@ _knit_ax_optimize() {
 # @param[in] best_id   Row id of the best trial (empty when none).
 # @param[in] best_idx  Ax trial index of the best trial (empty when none).
 # @param[in] best_obj  Objective value of the best trial (empty when none).
+# @param[in] best_params JSON object of the best trial's proposed axis values
+#   (empty when none); stored so "ax show" can print the winning configuration
+#   without a database or an Ax process.
 # ------------------------------------------------------------------------------
 _knit_ax_finish() {
     local dir="$1" campaign="$2" status="$3" trials_done="$4"
-    local best_id="${5:-}" best_idx="${6:-}" best_obj="${7:-}"
+    local best_id="${5:-}" best_idx="${6:-}" best_obj="${7:-}" best_params="${8:-}"
     printf '%s\n' "${status}" > "${dir}/status"
     # shellcheck disable=SC2016 # $-names in the filter are jq variables, not shell
     knit_jq -n \
@@ -862,7 +872,9 @@ _knit_ax_finish() {
         --argjson bidx "${best_idx:-null}" \
         --argjson bobj "${best_obj:-null}" \
         --arg  bid  "${best_id}" \
-        '{trials_done:$trials_done, best:{index:$bidx, objective:$bobj, id:$bid}}' \
+        --argjson bparams "${best_params:-null}" \
+        '{trials_done:$trials_done,
+          best:{index:$bidx, objective:$bobj, id:$bid, parameters:$bparams}}' \
         > "${dir}/result.json"
     knit_db_update_row "optimizations" "${campaign}" \
         "status=${status}" "best_id=${best_id}" "best_objective=${best_obj}"
@@ -1013,6 +1025,16 @@ _knit_ax_show() {
         [[ -n "${axes_line}" ]] && printf 'axes:       %s\n' "${axes_line}"
     else
         printf 'best:       %s\n' "${best:-—}"
+        # The winning configuration: the axis values that produced the best
+        # objective, recorded in result.json by "ax optimize". Printed as a
+        # "config" line ("<axis>=<value>, ..."), sorted by axis name so the order
+        # is stable. Absent before the campaign has run (or when a kill left no
+        # best), so the line is skipped unless parameters are present.
+        local config=""
+        [[ -f "${dir}/result.json" ]] && config=$(knit_jq -r '
+            (.best.parameters // {}) | to_entries | sort_by(.key)
+            | map("\(.key)=\(.value)") | join(", ")' "${dir}/result.json" 2>/dev/null)
+        [[ -n "${config}" ]] && printf 'config:     %s\n' "${config}"
     fi
     printf 'opt-id:     %s\n' "${opt_id}"
     printf 'command:    %s\n' "${ds[*]}"
@@ -2121,6 +2143,12 @@ _knit_ax_ask() {
     [[ -z "${trial_tag}" ]] && return 1
     local params
     params=$(knit_jq -c '.trials[0].params' <<<"${resp}")
+    # Stash the proposed values by trial index so _knit_ax_observe can persist the
+    # best trial's parameters. _knit_ax_trial_params comes from the enclosing
+    # _knit_ax_optimize frame through dynamic scope (mirrors _knit_ax_trial_row,
+    # set the same way in _knit_ax_observe).
+    # shellcheck disable=SC2154
+    _knit_ax_trial_params["${trial_tag}"]="${params}"
     local -a trial_argv
     # template / slot_by_param / group come from the enclosing _knit_ax_optimize
     # frame through dynamic scope.
@@ -2207,9 +2235,13 @@ _knit_ax_observe() {
             _knit_ax_best_obj="${objective}"
             _knit_ax_best_idx="${tag}"
             _knit_ax_best_id="${uuid}"
+            # The proposed values for this trial, stashed by _knit_ax_ask; kept so a
+            # kill before the clean finish still leaves the best configuration on disk.
+            _knit_ax_best_params="${_knit_ax_trial_params[${tag}]:-}"
         fi
         _knit_ax_finish "${dir}" "${campaign}" "running" "${_knit_ax_done}" \
-            "${_knit_ax_best_id}" "${_knit_ax_best_idx}" "${_knit_ax_best_obj}"
+            "${_knit_ax_best_id}" "${_knit_ax_best_idx}" "${_knit_ax_best_obj}" \
+            "${_knit_ax_best_params}"
         # Progress bar: a trial left flight. Count it as a usable-objective success
         # or a failure (same split as the tell above: an objective told "ok" vs a
         # failed/penalized trial), then redraw. No-op unless --show-progress.
